@@ -12,3 +12,10 @@ coleta_*.log
 __pycache__/
 build/log_build*.txt
 dist/
+# Cobertura Estimada rodando pelo Python (sem instalar): os dados ficam
+# na pasta do programa
+cobertura_cache/
+cobertura.log
+cobertura_erro.txt
+instancia.json
+janela/

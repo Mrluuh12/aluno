@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cobertura Estimada</title>
+<link rel="icon" href="/static/icone.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<header class="topo">
+  <div class="marca">
+    <svg viewBox="0 0 24 24" class="marca-ic" aria-hidden="true"><path d="M12 20.5a1.6 1.6 0 1 0 0-3.2 1.6 1.6 0 0 0 0 3.2Z" fill="currentColor"/><path d="M8.2 15.2a5.4 5.4 0 0 1 7.6 0M5.3 12.3a9.5 9.5 0 0 1 13.4 0M2.5 9.4a13.5 13.5 0 0 1 19 0" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/></svg>
+    <span>Cobertura Estimada</span>
+  </div>
+  <div class="topo-centro" id="topo-centro">
+    <label class="seletor">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6.5 9 4l6 2.5L21 4v13.5L15 20l-6-2.5L3 20Z M9 4v13.5 M15 6.5V20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+      <select id="vista"></select>
+    </label>
+    <div class="seg" id="seg-banda">
+      <button data-b="2.4 GHz">2,4 GHz</button>
+      <button data-b="5.8 GHz" class="on">5,8 GHz</button>
+    </div>
+  </div>
+  <div class="topo-acoes">
+    <span class="status" id="status"></span>
+    <button class="btn-topo" id="b-arquivos" title="Arquivos">
+      <svg viewBox="0 0 24 24"><path d="M3.5 7.5a2 2 0 0 1 2-2h4l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2h-13a2 2 0 0 1-2-2Z" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/></svg>
+      <span>Arquivos</span>
+    </button>
+    <button class="btn-topo" id="b-ajustes" title="Ajustes">
+      <svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h4M12 17h8" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/><circle cx="16" cy="7" r="2.2" fill="none" stroke="currentColor" stroke-width="1.7"/><circle cx="10" cy="17" r="2.2" fill="none" stroke="currentColor" stroke-width="1.7"/></svg>
+      <span>Ajustes</span>
+    </button>
+    <div class="menu-wrap">
+      <button class="btn-topo claro" id="b-exportar">
+        <svg viewBox="0 0 24 24"><path d="M12 4v11m0 0-4.2-4.2M12 15l4.2-4.2M5 19.5h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <span>Exportar</span>
+      </button>
+      <div class="menu" id="m-exportar" hidden>
+        <button data-acao="vista">Imagem e GeoTIFF da tela</button>
+        <button data-acao="relatorio">Relatório completo (PPT)</button>
+        <hr>
+        <button data-acao="planilha">Salvar planilha</button>
+        <button data-acao="planilha_como">Salvar planilha como…</button>
+      </div>
+    </div>
+  </div>
+</header>
+
+<main class="corpo">
+  <aside class="lateral">
+    <section class="cartoes" id="cartoes"></section>
+    <section class="lista">
+      <div class="lista-topo">
+        <h3>ERB/ERM</h3>
+        <span class="cont" id="cont-sel"></span>
+        <div class="acoes-mini">
+          <button id="b-todas">Todas</button>
+          <button id="b-nenhuma">Nenhuma</button>
+        </div>
+      </div>
+      <div class="busca">
+        <svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="m16 16 4 4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+        <input id="busca" type="search" placeholder="Buscar" autocomplete="off">
+      </div>
+      <div class="filtros" id="filtros">
+        <button data-f="todos" class="on">Todas</button>
+        <button data-f="ERB">ERB</button>
+        <button data-f="ERM">ERM</button>
+        <button data-f="proposta">Propostas</button>
+      </div>
+      <ul class="txs" id="txs"></ul>
+    </section>
+  </aside>
+
+  <section class="mapa" id="mapa">
+    <canvas id="cv"></canvas>
+    <div class="ferramentas">
+      <div class="grupo-ferr">
+        <button id="z-mais" title="Aproximar"><svg viewBox="0 0 24 24"><path d="M12 6v12M6 12h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+        <button id="z-menos" title="Afastar"><svg viewBox="0 0 24 24"><path d="M6 12h12" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg></button>
+        <button id="z-ajustar" title="Ajustar"><svg viewBox="0 0 24 24"><path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg></button>
+      </div>
+      <div class="grupo-ferr">
+        <button id="t-linha" class="on" title="Linha do requisito"><svg viewBox="0 0 24 24"><path d="M3 15c3-6 6 2 9-3s6 1 9-4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+        <button id="t-nomes" class="on" title="Nomes"><svg viewBox="0 0 24 24"><path d="M3.8 12.2V5.6a1.8 1.8 0 0 1 1.8-1.8h6.6l8 8a1.8 1.8 0 0 1 0 2.5l-6.1 6.1a1.8 1.8 0 0 1-2.5 0Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><circle cx="8.3" cy="8.3" r="1.6" fill="currentColor"/></svg></button>
+        <button id="t-med" title="Medições"><svg viewBox="0 0 24 24"><circle cx="7" cy="16" r="2.3" fill="currentColor"/><circle cx="12" cy="9" r="2.3" fill="currentColor"/><circle cx="17.5" cy="14" r="2.3" fill="currentColor"/></svg></button>
+      </div>
+      <div class="grupo-ferr">
+        <button id="t-proposta" title="Nova ERB/ERM no mapa"><svg viewBox="0 0 24 24"><path d="M12 3.5 5 17h14Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/><path d="M12 9.5v4.5M9.8 11.8h4.4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg></button>
+      </div>
+      <div class="opac" title="Transparência do calor">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="1.7"/><path d="M12 4.5a7.5 7.5 0 0 1 0 15Z" fill="currentColor"/></svg>
+        <input id="opac" type="range" min="0" max="100" value="85">
+      </div>
+    </div>
+    <div class="leitura" id="leitura" hidden></div>
+    <div class="legenda" id="legenda" hidden>
+      <div class="leg-tit">RSSI estimado <span>dBm</span></div>
+      <canvas id="cv-leg" width="320" height="12"></canvas>
+      <div class="leg-marcas" id="leg-marcas"></div>
+    </div>
+    <div class="aviso-modo" id="aviso-modo" hidden>Clique no mapa para posicionar <button id="b-cancelar-modo">Cancelar</button></div>
+    <div class="progresso" id="progresso" hidden>
+      <div class="prog-tit" id="prog-tit">Calculando</div>
+      <div class="barra"><div id="prog-barra"></div></div>
+      <div class="prog-sub" id="prog-sub"></div>
+    </div>
+    <div class="vazio" id="vazio" hidden>
+      <svg viewBox="0 0 64 64" class="vazio-ic"><path d="M8 18 24 11l16 7 16-7v35l-16 7-16-7-16 7Z M24 11v35 M40 18v35" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linejoin="round"/></svg>
+      <h2>Comece pelos arquivos</h2>
+      <p>TIF · LAS/LAZ · KMZ · planilha das ERB/ERM (CSV) · MeshMapper</p>
+      <button class="btn grande primario" id="b-vazio-arquivos">Adicionar arquivos</button>
+    </div>
+  </section>
+
+  <aside class="editor" id="editor" hidden></aside>
+</main>
+
+<div class="fundo-gaveta" id="fundo-gaveta" hidden></div>
+<aside class="gaveta" id="g-arquivos" hidden>
+  <header><h3>Arquivos</h3><button class="fechar" data-fechar>✕</button></header>
+  <div class="gaveta-corpo">
+    <div class="g-sec"><h4>Áreas e terreno</h4><ul class="arqs" id="l-areas"></ul></div>
+    <div class="g-sec"><h4>Planilha das ERB/ERM</h4><ul class="arqs" id="l-planilha"></ul></div>
+    <div class="g-sec"><h4>Medições</h4><ul class="arqs" id="l-medicoes"></ul></div>
+    <div class="g-avisos" id="g-avisos"></div>
+  </div>
+  <footer>
+    <button class="btn" id="b-adicionar">Adicionar arquivos</button>
+    <button class="btn primario" id="b-calcular">Calcular</button>
+  </footer>
+</aside>
+<aside class="gaveta" id="g-ajustes" hidden>
+  <header><h3>Ajustes</h3><button class="fechar" data-fechar>✕</button></header>
+  <div class="gaveta-corpo" id="ajustes-corpo"></div>
+</aside>
+<div class="toast" id="toast" hidden></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

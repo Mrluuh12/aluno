@@ -7020,7 +7020,10 @@ class TestCoberturaEstimada(unittest.TestCase):
             _, pares, _ = self.ce.estimar(mos, [self._tx()], ["5.8 GHz"], self.ce.PADROES, med)
             res.append([p[3] for p in pares])
         self.assertAlmostEqual(res[0][0], res[1][0], delta=0.5)   # antes da 2ª, igual
-        self.assertGreater(res[0][1] - res[1][1], 15)              # depois, bem mais perda
+        # Depois, bem mais perda. (Muros de 20 m de largura: o canto de trás
+        # do 1º também é crista, ~13 dB; antes ele ficava de fora e
+        # escondia o 2º muro — a diferença chegou a dar 0.)
+        self.assertGreater(res[0][1] - res[1][1], 8)
 
     def test_setor_atenua_fora_da_abertura(self):
         mos = self.ce.mosaico([self.las])
@@ -7356,6 +7359,686 @@ class TestCoberturaEstimada(unittest.TestCase):
         jan = (aqui / "site_survey.py").read_text(encoding="utf-8")
         self.assertIn("*.las *.laz", jan)
         self.assertIn('text="ERB/ERM…"', jan)
+
+
+# ══════════════════════════════════════════════════════════════════
+# CONFERÊNCIA DO CÁLCULO DA COBERTURA
+#
+# O modelo contra contas feitas à mão, em terrenos montados direto em
+# matriz (onde se sabe a resposta), e o cálculo rápido (polar, guardado em
+# 1 byte) contra um cálculo independente, ponto a ponto, pelo perfil reto
+# antena → veículo — inclusive pelos dois métodos de referência da ITU-R
+# P.526 para várias cristas (Deygout e Bullington).
+# ══════════════════════════════════════════════════════════════════
+_R_TERRA = 6371000.0
+
+
+def _mos_np(z, chao=None, cel=3.0):
+    """Terreno direto de matrizes (linha 0 = norte), em SIRGAS 2000 / UTM 23S."""
+    import numpy as np
+    from affine import Affine
+    from rasterio.crs import CRS
+    z = np.asarray(z, dtype="float32")
+    return {"z": z, "chao": z.copy() if chao is None else np.asarray(chao, dtype="float32"),
+            "transform": Affine(cel, 0, 600000.0, 0, -cel, 7900000.0),
+            "crs": CRS.from_epsg(31983), "arquivos": [], "caminhos": []}
+
+
+def _centro(mos, col, lin):
+    tr = mos["transform"]
+    return tr.c + (col + 0.5) * tr.a, tr.f + (lin + 0.5) * tr.e
+
+
+def _fspl(d_m, f_mhz):
+    """Espaço livre na forma de livro (d em km)."""
+    import math
+    return 20 * math.log10(d_m / 1000.0) + 20 * math.log10(f_mhz) + 32.45
+
+
+def _j_itu(nu):
+    import math
+    return 6.9 + 20 * math.log10(math.sqrt((nu - 0.1) ** 2 + 1) + nu - 0.1) if nu > -0.78 else 0.0
+
+
+def _j_exato(nu):
+    """Gume de faca pela integral de Fresnel, sem aproximação."""
+    import numpy as np
+    from scipy.special import fresnel
+    S, C = fresnel(np.asarray(nu, dtype="float64"))
+    return -20 * np.log10(np.sqrt((0.5 - C) ** 2 + (0.5 - S) ** 2) / np.sqrt(2.0))
+
+
+def _perfil_reto(mos, x0, y0, h_tx, x, y, prm):
+    """O perfil antena → veículo pela linha reta, amostrado a meia célula
+    (independente do polar do cálculo rápido): (D, d, z, h_rx), com a
+    curvatura da Terra e a zona livre do mastro."""
+    import math, numpy as np
+    tr = mos["transform"]; ny, nx = mos["z"].shape
+    kR = prm["k"] * _R_TERRA
+    D = math.hypot(x - x0, y - y0)
+    n = max(2, int(D / (abs(tr.a) / 2)))
+    t = np.arange(1, n) / n
+    d = t * D
+
+    def amostra(g, xs, ys):
+        c = np.floor((xs - tr.c) / tr.a).astype(int); l = np.floor((ys - tr.f) / tr.e).astype(int)
+        ok = (c >= 0) & (c < nx) & (l >= 0) & (l < ny)
+        out = np.full(np.shape(xs), np.nan)
+        out[ok] = g[l[ok], c[ok]]
+        return out
+    xs, ys = x0 + t * (x - x0), y0 + t * (y - y0)
+    z = amostra(mos["z"], xs, ys)
+    z = np.where(d <= prm["raio_livre_mastro_m"], amostra(mos["chao"], xs, ys), z)
+    z = z - d ** 2 / (2 * kR)
+    h_rx = amostra(mos["chao"], np.array([x]), np.array([y]))[0] + prm["altura_rx_m"] - D ** 2 / (2 * kR)
+    return D, d, z, h_rx
+
+
+def _deygout(d, z, D, h_tx, h_rx, lam, nivel=0, mesma=10.0):
+    """Deygout de livro: a crista de maior ν e, em cada lado, a de maior ν
+    do sub-trecho (até 3 cristas). O que está a menos de `mesma` metros da
+    principal é o mesmo obstáculo (um muro de 3 m amostrado a cada 1,5 m
+    virava duas cristas e somava ~11 dB)."""
+    import numpy as np
+    if d.size == 0 or not np.isfinite(z).any():
+        return 0.0
+    nu = (z - (h_tx + (h_rx - h_tx) * d / D)) * np.sqrt(2.0 * D / (lam * d * (D - d)))
+    i = int(np.nanargmax(nu))
+    if not nu[i] > -0.78:
+        return 0.0
+    L = _j_itu(float(nu[i]))
+    if nivel == 0:
+        a = d < d[i] - mesma
+        b = d > d[i] + mesma
+        L += _deygout(d[a], z[a], d[i], h_tx, z[i], lam, 1)
+        L += _deygout(d[b] - d[i], z[b], D - d[i], z[i], h_rx, lam, 1)
+    return L
+
+
+def _bullington(d, z, D, h_tx, h_rx, lam):
+    """ITU-R P.526, método geral (Bullington): uma crista equivalente no
+    encontro dos horizontes da antena e do veículo."""
+    import math, numpy as np
+    s_tim = np.nanmax((z - h_tx) / d)
+    s_tr = (h_rx - h_tx) / D
+    if s_tim < s_tr:
+        return _j_itu(float(np.nanmax((z - (h_tx + s_tr * d)) * np.sqrt(2 * D / (lam * d * (D - d))))))
+    s_rim = np.nanmax((z - h_rx) / (D - d))
+    db = (h_rx - h_tx + s_rim * D) / (s_tim + s_rim)
+    hb = h_tx + s_tim * db - (h_tx * (D - db) + h_rx * db) / D
+    return _j_itu(float(hb * math.sqrt(2 * D / (lam * db * (D - db)))))
+
+
+def _mesmo_metodo(d, z, D, h_tx, h_rx, lam, seps=(10.0, 30.0, 100.0)):
+    """O método do cálculo rápido refeito no perfil reto: A = horizonte da
+    antena; B = o horizonte visto do topo de A procurado a partir de 10, 30
+    e 100 m dele, o de maior ν; Deygout com as duas. Separa o erro da
+    amostragem polar do erro do método."""
+    import math, numpy as np
+    s = (z - h_tx) / d
+    i = int(np.nanargmax(s))
+    s_rx = (h_rx - h_tx) / D
+    nuA = d[i] * (s[i] - s_rx) * math.sqrt(2 * (1 / d[i] + 1 / max(D - d[i], 1e-3)) / lam)
+    t_rx = (h_rx - z[i]) / (D - d[i])
+    nuB2, B = -math.inf, None
+    for sep in seps:
+        m = (d - d[i]) >= sep
+        if not (m.any() and np.isfinite(z[m]).any()):
+            continue
+        t = (z[m] - z[i]) / (d[m] - d[i])
+        j = int(np.nanargmax(t))
+        dB, zB = d[m][j], z[m][j]
+        a1 = dB - d[i]
+        nu = a1 * (t[j] - t_rx) * math.sqrt(2 * (1 / a1 + 1 / max(D - dB, 1e-3)) / lam)
+        if nu > nuB2:
+            nuB2, B = nu, (dB, zB)
+    nuB1 = nuA2 = -math.inf
+    if B is not None:
+        dB, zB = B
+        nuB1 = (zB - (h_tx + s_rx * dB)) * math.sqrt(2 * (1 / dB + 1 / max(D - dB, 1e-3)) / lam)
+        nuA2 = (z[i] - (h_tx + (zB - h_tx) * d[i] / dB)) * math.sqrt(
+            2 * (1 / d[i] + 1 / (dB - d[i])) / lam)
+    p, s2 = (nuB1, nuA2) if nuB1 > nuA else (nuA, nuB2)
+    return _j_itu(p) + (_j_itu(s2) if p > 0 else 0.0)
+
+
+class TestConferenciaDoCalculo(unittest.TestCase):
+    """Cada parte do modelo contra a conta à mão."""
+
+    def setUp(self):
+        try:
+            import rasterio, scipy  # noqa: F401
+        except ImportError:
+            self.skipTest("rasterio/scipy ausentes")
+        import cobertura_estimada as ce
+        self.ce = ce
+        self.prm = dict(ce.PADROES)
+
+    def _plano(self, nx=420, ny=21, z0=900.0):
+        import numpy as np
+        return np.full((ny, nx), z0, dtype="float32")
+
+    def _perda(self, mos, col, lin, h_tx, k, banda="5.8 GHz", prm=None):
+        """A perda no raio 0 (para o leste), no passo k = (k+1)·célula."""
+        prm = prm or self.prm
+        geo = self.ce._geometria(mos, _centro(mos, col, lin), h_tx, prm)
+        return float(self.ce.perda_caminho_db(geo, self.ce.FREQ_MHZ[banda])[0, k]), geo
+
+    def _alturas(self, d, z_tx_chao, h_tx, z_rx_chao, prm=None):
+        prm = prm or self.prm
+        kR = prm["k"] * _R_TERRA
+        return h_tx, z_rx_chao + prm["altura_rx_m"] - d ** 2 / (2 * kR)
+
+    # ── espaço livre e gume de faca ──
+    def test_espaco_livre_e_a_formula_de_livro(self):
+        import math
+        # Âncora fixa: 1 km em 2437 MHz são 100,19 dB.
+        self.assertAlmostEqual(_fspl(1000, 2437), 100.19, delta=0.01)
+        mos = _mos_np(self._plano())
+        prm = dict(self.prm, raio_m=1200.0)
+        for k in (32, 99, 332):
+            d = (k + 1) * 3.0
+            for b in ("2.4 GHz", "5.8 GHz"):
+                perda, geo = self._perda(mos, 10, 10, 950.0, k, b, prm)
+                _, h_rx = self._alturas(d, 900, 950, 900, prm)
+                esperado = _fspl(math.hypot(d, h_rx - 950.0), self.ce.FREQ_MHZ[b])
+                self.assertAlmostEqual(perda, esperado, delta=0.02, msg=(k, b))
+
+    def test_j_de_nu_segue_a_integral_de_fresnel(self):
+        import numpy as np
+        nu = np.linspace(-0.7, 25, 3000)
+        erro = self.ce.perda_difracao_db(nu) - _j_exato(nu)
+        self.assertLess(float(np.abs(erro).max()), 0.2)
+        self.assertAlmostEqual(float(_j_exato([0.0])[0]), 6.02, delta=0.01)
+        self.assertEqual(float(self.ce.perda_difracao_db([-0.8])[0]), 0.0)
+
+    def test_uma_crista_bate_com_a_conta_a_mao(self):
+        import math
+        z = self._plano()
+        z[:, 110] = 920.0                   # muro de 20 m a 300 m da antena (col 10)
+        mos = _mos_np(z, self._plano())
+        kR = self.prm["k"] * _R_TERRA
+        for b in ("2.4 GHz", "5.8 GHz"):
+            lam = 299.792458 / self.ce.FREQ_MHZ[b]
+            perda, _ = self._perda(mos, 10, 10, 906.0, 199, b)       # veículo a 600 m
+            h_rx = 904.0 - 600.0 ** 2 / (2 * kR)
+            h = (920.0 - 300.0 ** 2 / (2 * kR)) - (906.0 + (h_rx - 906.0) * 0.5)
+            nu = h * math.sqrt(2 / lam * (1 / 300.0 + 1 / 300.0))
+            livre = _fspl(math.hypot(600.0, h_rx - 906.0), self.ce.FREQ_MHZ[b])
+            self.assertAlmostEqual(perda, livre + _j_itu(nu), delta=0.05, msg=b)
+            self.assertAlmostEqual(perda, livre + float(_j_exato([nu])[0]), delta=0.25, msg=b)
+            self.assertGreater(nu, 3)
+
+    def _duas(self, h1, h2, col2):
+        import math
+        z = self._plano()
+        z[:, 110] = 900.0 + h1
+        z[:, col2] = 900.0 + h2
+        mos = _mos_np(z, self._plano())
+        perda, _ = self._perda(mos, 10, 10, 906.0, 199)
+        D, d, zz, h_rx = _perfil_reto(mos, *_centro(mos, 10, 10), 906.0,
+                                      *_centro(mos, 210, 10), self.prm)
+        lam = 299.792458 / 5785.0
+        return perda - _fspl(math.hypot(D, h_rx - 906.0), 5785.0), \
+            _deygout(d, zz, D, 906.0, h_rx, lam), _bullington(d, zz, D, 906.0, h_rx, lam)
+
+    def test_duas_cristas_seguem_o_deygout(self):
+        # 1ª é a principal (30 m a 300 m); a 2ª (20 m a 500 m) barra a
+        # linha do topo da 1ª até o veículo.
+        dif, dey, bul = self._duas(30.0, 20.0, 176)
+        self.assertAlmostEqual(dif, dey, delta=0.3)
+        self.assertGreater(dif, bul)
+        # 2ª mais alta que a 1ª (borda baixa e depois uma pilha): a 2ª vira
+        # a principal. Antes, medir a 2ª do topo da 1ª dava ~15 dB a mais
+        # que o Deygout e ~28 dB a mais que o Bullington.
+        dif, dey, bul = self._duas(20.0, 25.0, 160)
+        self.assertAlmostEqual(dif, dey, delta=0.3)
+        self.assertLess(dif, dey + 0.3)
+        self.assertGreater(dif, bul)
+
+    def test_crista_perto_nao_esconde_a_maior_depois(self):
+        import math
+        # Muro largo (18 m, topo plano) a 300 m e outro igual a 500 m. O
+        # canto de trás do 1º é o horizonte visto do topo dele e escondia o
+        # 2º: o veículo a 600 m saía com a perda de um muro só.
+        def perda(cols):
+            z = self._plano()
+            for c in cols:
+                z[:, c] = 920.0
+            mos = _mos_np(z, self._plano())
+            return self._perda(mos, 10, 10, 906.0, 199)[0]
+        um = perda(range(110, 117))
+        dois = perda(list(range(110, 117)) + list(range(176, 183)))
+        self.assertGreater(dois - um, 8)
+        # E o canto de trás do muro largo também é crista (a 5,8 GHz a zona
+        # de Fresnel ali tem ~1 m): mais perda que o muro fino.
+        self.assertGreater(um - perda([110]), 5)
+
+    def test_curvatura_da_terra(self):
+        import math, numpy as np
+        # Antena e veículo a 10 m; crista de 9,5 m a 6 km, no meio de 12 km.
+        # Em Terra plana ela fica 0,5 m ABAIXO da linha (ν < 0, ~5,5 dB);
+        # com k = 4/3 o bojo no meio, 6 km·6 km / 2kR = 2,12 m, a põe
+        # 1,62 m ACIMA. (Terra lisa além do horizonte não é caso de gume
+        # de faca — e a 3 km de raio, com mastro de 6 m, não acontece.)
+        z = np.zeros((3, 520), dtype="float32")
+        z[:, 201] = 9.5
+        mos = _mos_np(z, np.zeros_like(z), cel=30.0)
+        base = dict(self.prm, raio_m=15000.0, altura_rx_m=10.0)
+        lam = 299.792458 / 5785.0
+        for k, h in ((4 / 3, 9.5 + 6000.0 ** 2 / (2 * 4 / 3 * _R_TERRA) - 10.0), (1e9, -0.5)):
+            perda, _ = self._perda(mos, 1, 1, 10.0, 399, prm=dict(base, k=k))
+            nu = h * math.sqrt(2 / lam * (2 / 6000.0))
+            h_rx = 10.0 - 12000.0 ** 2 / (2 * k * _R_TERRA)
+            esperado = _fspl(math.hypot(12000.0, h_rx - 10.0), 5785.0) + _j_itu(nu)
+            self.assertAlmostEqual(perda, esperado, delta=0.05, msg=k)
+        com, _ = self._perda(mos, 1, 1, 10.0, 399, prm=dict(base, k=4 / 3))
+        sem, _ = self._perda(mos, 1, 1, 10.0, 399, prm=dict(base, k=1e9))
+        self.assertAlmostEqual(com - sem, 2.1, delta=0.2)
+
+    def test_setor_e_diagrama_vertical(self):
+        import numpy as np
+        ce = self.ce
+        self.assertEqual(list(ce.perda_setor_db(np.array([90.0, 60.0, 120.0, 270.0, 30.0]), 90.0, 60.0)),
+                         [0.0, 3.0, 3.0, 20.0, 12.0])
+        # Rumo passa pelo norte: 350° e 10° estão a 20° um do outro.
+        self.assertAlmostEqual(float(ce.perda_setor_db(np.array([350.0]), 10.0, 40.0)[0]), 3.0)
+        # Inclinado 5° para baixo: quem está 5° abaixo fica no centro do feixe.
+        self.assertEqual(float(ce.perda_vertical_db(np.array([-5.0]), 10.0, 5.0)[0]), 0.0)
+        self.assertEqual(float(ce.perda_vertical_db(np.array([5.0]), 10.0, 5.0)[0]), 12.0)
+
+    # ── o que o LAS traz ──
+    def test_mastro_nao_barra_a_propria_antena(self):
+        import math
+        z = self._plano()
+        z[9:12, 9:12] = 908.0              # torre/contêiner: 8 m em volta da antena
+        mos = _mos_np(z, self._plano())
+        livre = _fspl(math.hypot(300.0, self._alturas(300.0, 900, 906, 900)[1] - 906.0), 5785.0)
+        com, _ = self._perda(mos, 10, 10, 906.0, 99)
+        self.assertAlmostEqual(com, livre, delta=0.05)
+        sem, _ = self._perda(mos, 10, 10, 906.0, 99, prm=dict(self.prm, raio_livre_mastro_m=0.0))
+        self.assertGreater(sem, livre + 15)
+
+    def test_veiculo_no_chao_debaixo_da_copa(self):
+        import math, numpy as np
+        z = self._plano(); chao = self._plano()
+        z[:, 190:231] = 915.0              # mata de 15 m de 540 m a 663 m
+        mos = _mos_np(z, chao)
+        livre = _fspl(math.hypot(600.0, self._alturas(600.0, 900, 906, 900)[1] - 906.0), 5785.0)
+        no_chao, geo = self._perda(mos, 10, 10, 906.0, 199)
+        # A antena do veículo fica 4 m acima do CHÃO, e a copa na frente barra.
+        self.assertGreater(no_chao, livre + 20)
+        e = float(self.ce.elevacao_graus(geo)[0, 199])
+        h_rx = self._alturas(600.0, 900, 906, 900)[1]
+        self.assertAlmostEqual(e, math.degrees(math.asin((h_rx - 906.0) / math.hypot(600, h_rx - 906))),
+                               delta=0.01)
+        # Sem o chão (só a superfície), o veículo "subiria" na copa.
+        so_sup, _ = self._perda(_mos_np(z), 10, 10, 906.0, 199)
+        self.assertLess(so_sup, livre + 7)
+
+    def test_ponto_meia_celula_fora_do_terreno_fica_de_fora(self):
+        import numpy as np
+        mos = _mos_np(self._plano(nx=60, ny=21))
+        geo = self.ce._geometria(mos, _centro(mos, 2, 10), 906.0, dict(self.prm, raio_m=300.0))
+        # Raio para oeste (180°): a antena está a 7,5 m da borda; o passo
+        # de 9 m já cai fora — antes o int() truncava −0,5 para 0.
+        oeste = geo["n_rad"] // 2
+        self.assertTrue(bool(geo["ok"][oeste, 1]))           # 6 m: dentro
+        self.assertFalse(bool(geo["ok"][oeste, 2]))          # 9 m: fora
+        self.assertTrue(np.isnan(self.ce.perda_caminho_db(geo, 5785.0)[oeste, 2]))
+
+    # ── o cálculo rápido contra o ponto a ponto ──
+    def test_rapido_bate_com_o_perfil_ponto_a_ponto_numa_cava(self):
+        import math, numpy as np
+        import cobertura_projeto as cp
+        ce = self.ce
+        cel, n = 3.0, 320
+        ix = (np.arange(n) + 0.5) * cel - n * cel / 2
+        E, N = np.meshgrid(ix, -ix)
+        r = np.sqrt((E / 300.0) ** 2 + (N / 220.0) ** 2)
+        t = np.clip((1 - r) / 0.75 * 10, 0, 10); kb = np.floor(t); fb = t - kb
+        z = np.where(r < 1, 900.0 - 10 * (kb + np.minimum(fb / 0.4, 1.0)),
+                     900.0 + 3 * np.sin(E / 90.0)).astype("float32")
+        mos = _mos_np(z, z.copy(), cel)
+        prm = dict(self.prm, raio_m=480.0)
+        col, lin = n // 2, int((n * cel / 2 - 250.0) / cel)     # na borda norte
+        xy = _centro(mos, col, lin)
+        h_tx = float(z[lin, col]) + 6.0
+        geo = ce._geometria(mos, xy, h_tx, prm)
+        c = cp.Calculo(xy, h_tx, geo["n_rad"], geo["K"], geo["cel"],
+                       {b: cp._q_perda(ce.perda_caminho_db(geo, ce.FREQ_MHZ[b])) for b in cp.BANDAS},
+                       cp._q_elev(ce.elevacao_graus(geo)), "t")
+        pj = cp.Projeto.__new__(cp.Projeto); pj.prm = prm
+        rng = np.random.default_rng(5)
+        ang = rng.uniform(0, 2 * math.pi, 900); dist = rng.uniform(25, 470, 900)
+        xs, ys = xy[0] + dist * np.cos(ang), xy[1] + dist * np.sin(ang)
+        dentro = (np.abs(xs - 600000 - n * cel / 2) < n * cel / 2 - 3) & \
+                 (np.abs(ys - 7900000 + n * cel / 2) < n * cel / 2 - 3)
+        xs, ys = xs[dentro][:500], ys[dentro][:500]
+        lam = 299.792458 / 5785.0
+        rap = pj._perda_nos_pontos(c, "5.8 GHz", xs, ys, 0.0, 0.0, None)
+        mesmo, dey, bul, livre = [], [], [], []
+        for x, y in zip(xs, ys):
+            D, d, zz, h_rx = _perfil_reto(mos, xy[0], xy[1], h_tx, x, y, prm)
+            fs = _fspl(math.hypot(D, h_rx - h_tx), 5785.0)
+            livre.append(fs)
+            mesmo.append(fs + _mesmo_metodo(d, zz, D, h_tx, h_rx, lam))
+            dey.append(fs + _deygout(d, zz, D, h_tx, h_rx, lam))
+            bul.append(fs + _bullington(d, zz, D, h_tx, h_rx, lam))
+        mesmo, dey, bul, livre = map(np.array, (mesmo, dey, bul, livre))
+        # O 1 byte guarda até 167 dB (−130 dBm, muito abaixo do mapa).
+        ok = np.isfinite(rap) & (rap < 166) & (mesmo < 166) & (np.maximum(dey, bul) < 166)
+        self.assertGreater(int(ok.sum()), 250)
+        e = np.abs(rap[ok] - mesmo[ok])
+        self.assertLess(float(np.median(e)), 0.5)             # a amostragem polar
+        self.assertLess(float(np.percentile(e, 90)), 4.0)
+        # Na visada, espaço livre.
+        vis = ok & (dey - livre < 0.5)
+        self.assertGreater(int(vis.sum()), 30)
+        self.assertLess(float(np.percentile(np.abs(rap[vis] - livre[vis]), 90)), 0.5)
+        # E o método fica entre as duas referências da ITU-R P.526.
+        lo, hi = np.minimum(dey, bul)[ok] - 3, np.maximum(dey, bul)[ok] + 3
+        entre = float(np.mean((rap[ok] >= lo) & (rap[ok] <= hi)))
+        self.assertGreater(entre, 0.85, entre)
+        self.assertLess(abs(float(np.median(rap[ok] - bul[ok]))), 1.0)
+
+
+def _las_relevo(caminho, z_de, lado_m=450.0, passo=2.0, copa_de=None):
+    """LAS em SIRGAS 2000 / UTM 23S em volta de (_LAT0, _LON0): chão
+    z_de(e, n) (metros a leste e ao norte da origem), classe 2; copa
+    (classe 5) onde copa_de(e, n) > 0. Devolve (caminho, origem UTM)."""
+    import numpy as np, laspy
+    from rasterio.warp import transform as wt
+    from rasterio.crs import CRS
+    ox, oy = wt("EPSG:4326", "EPSG:31983", [_LON0], [_LAT0])
+    e, n = np.meshgrid(np.arange(-lado_m, lado_m, passo), np.arange(-lado_m, lado_m, passo))
+    e, n = e.ravel(), n.ravel()
+    z = z_de(e, n)
+    xs, ys, zs, cl = [e], [n], [z], [np.full(e.shape, 2, np.uint8)]
+    if copa_de is not None:
+        h = copa_de(e, n); m = h > 0
+        xs.append(e[m]); ys.append(n[m]); zs.append(z[m] + h[m])
+        cl.append(np.full(int(m.sum()), 5, np.uint8))
+    xs, ys, zs, cl = map(np.concatenate, (xs, ys, zs, cl))
+    hd = laspy.LasHeader(point_format=3, version="1.4")
+    hd.offsets = [ox[0] - lado_m, oy[0] - lado_m, 0]; hd.scales = [0.01, 0.01, 0.01]
+    hd.vlrs.append(laspy.vlrs.known.WktCoordinateSystemVlr(CRS.from_epsg(31983).to_wkt()))
+    l = laspy.LasData(hd); l.x, l.y, l.z = xs + ox[0], ys + oy[0], zs
+    l.classification = cl
+    l.write(str(caminho))
+    return str(caminho), (ox[0], oy[0])
+
+
+def _latlon_utm(x, y):
+    from rasterio.warp import transform as wt
+    lo, la = wt("EPSG:31983", "EPSG:4326", [x], [y])
+    return la[0], lo[0]
+
+
+class TestProjetoCobertura(unittest.TestCase):
+    """O programa inteiro: projeto, vista, composição, calibração, planilha,
+    cache e o servidor local."""
+
+    @classmethod
+    def setUpClass(cls):
+        try:
+            import rasterio, laspy, scipy  # noqa: F401
+        except ImportError:
+            raise unittest.SkipTest("rasterio/laspy/scipy ausentes")
+        import numpy as np
+        cls.base = Path(tempfile.mkdtemp())
+        # Plano a 900 m com um muro de 30 m de 150 a 160 m AO NORTE da ERM-01.
+        muro = lambda e, n: np.where((n >= 150) & (n <= 160) & (np.abs(e) <= 220), 930.0, 900.0)
+        cls.las, (cls.ox, cls.oy) = _las_relevo(cls.base / "Pátio Norte.las", muro)
+        la1, lo1 = _latlon_utm(cls.ox, cls.oy)
+        la2, lo2 = _latlon_utm(cls.ox - 250, cls.oy - 200)
+        cls.csv = cls.base / "infraestrutura.csv"
+        cls.csv.write_text(
+            "nome;lat;lon;altura_m;potencia_24_dbm;potencia_58_dbm;ganho_24_dbi;ganho_58_dbi;"
+            "abertura_vertical_24;abertura_vertical_58;observacao\n"
+            f"ERM-01;{la1:.8f};{lo1:.8f};6;23;24;5;7;25;15;mastro novo\n"
+            f"ERB-01;{la2:.8f};{lo2:.8f};8;23;24;5;7;25;15;\n".replace(".", ","),
+            encoding="utf-8-sig")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.base, True)
+
+    def setUp(self):
+        import cobertura_projeto as cp
+        self.cp = cp
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        antes = os.getcwd(); os.chdir(self.tmp)
+        self.addCleanup(os.chdir, antes)
+
+    def _projeto(self, pasta=None):
+        p = self.cp.Projeto(pasta or self.tmp)
+        p.prm["raio_m"] = 700.0
+        if not p.arquivos:
+            p.adicionar([self.las, str(self.csv)])
+        p.abrir()
+        return p
+
+    def _px(self, p, v, de, dn):
+        la, lo = _latlon_utm(self.ox + de, self.oy + dn)
+        x, y = v.px_de(la, lo)
+        return int(round(x)), int(round(y))
+
+    def test_sombra_do_muro_fica_ao_norte_na_imagem(self):
+        import numpy as np
+        p = self._projeto()
+        v = p.vista("a0")
+        p.compor("a0", "5.8 GHz", ["ERM-01"])
+        val = p._comp["a0"]["val"]
+        pts = {k: self._px(p, v, *dd) for k, dd in
+               {"N": (0, 300), "S": (0, -300), "L": (300, 0), "O": (-300, 0), "ERM": (0, 0)}.items()}
+        # Norte é para cima na imagem, leste para a direita.
+        self.assertLess(pts["N"][1], pts["ERM"][1]); self.assertGreater(pts["S"][1], pts["ERM"][1])
+        self.assertGreater(pts["L"][0], pts["ERM"][0]); self.assertLess(pts["O"][0], pts["ERM"][0])
+        # A grade da vista sabe onde cada pixel está no terreno.
+        for k, (x, y) in pts.items():
+            de, dn = {"N": (0, 300), "S": (0, -300), "L": (300, 0), "O": (-300, 0), "ERM": (0, 0)}[k]
+            self.assertLess(abs(v.grade.X[y, x] - (self.ox + de)), 3 * v.grade.m_px, k)
+            self.assertLess(abs(v.grade.Y[y, x] - (self.oy + dn)), 3 * v.grade.m_px, k)
+        s = {k: float(val[y, x]) for k, (x, y) in pts.items() if k != "ERM"}
+        self.assertLess(s["N"], s["S"] - 15, s)               # atrás do muro
+        self.assertLess(abs(s["L"] - s["S"]), 2.0, s)
+        self.assertLess(abs(s["O"] - s["S"]), 2.0, s)
+
+    def test_contas_da_tela_batem_com_a_grade(self):
+        import numpy as np
+        p = self._projeto()
+        r = p.compor("a0", "5.8 GHz", ["ERM-01", "ERB-01"])
+        comp = p._comp["a0"]; v = p.vista("a0")
+        dentro = v.grade.dentro; val = comp["val"]
+        req = p.prm["requisito_dbm"]
+        acima = dentro & np.isfinite(val) & (val > req)
+        self.assertAlmostEqual(r["estat"]["pct_acima"], round(100 * acima.sum() / dentro.sum(), 1))
+        self.assertAlmostEqual(sum(r["estat"]["melhor_servidor_pct"].values()),
+                               r["estat"]["pct_acima"], delta=0.3)
+        # O que a leitura sob o cursor diz é o mesmo pixel da grade.
+        x, y = self._px(p, v, 0, -200)
+        lido = p.valor_em("a0", x + 0.5, y + 0.5)
+        self.assertAlmostEqual(lido["dbm"], round(float(val[y, x]), 1))
+        self.assertEqual(lido["servidor"], comp["nomes"][int(comp["idx"][y, x])])
+        self.assertEqual(lido["fortes"][0]["nome"], lido["servidor"])
+        self.assertAlmostEqual(lido["fortes"][0]["dbm"], lido["dbm"], delta=0.15)
+        self.assertAlmostEqual(lido["fortes"][0]["dist_m"], 200, delta=3)
+
+    def test_potencia_e_cabo_somam_sem_refazer_o_perfil(self):
+        import numpy as np
+        p = self._projeto()
+        p.compor("a0", "5.8 GHz", ["ERM-01"]); antes = p._comp["a0"]["val"].copy()
+        calc = p.calc["ERM-01"]
+        self.assertEqual(p.atualizar_tx("ERM-01", {"wlan": {"5.8 GHz": {"potencia_dbm": 27}}}), "soma")
+        self.assertEqual(p.atualizar_tx("ERM-01", {"perda_cabo_db": 2}), "soma")
+        self.assertIs(p.calc["ERM-01"], calc)
+        p.compor("a0", "5.8 GHz", ["ERM-01"]); depois = p._comp["a0"]["val"]
+        ok = np.isfinite(antes)
+        np.testing.assert_allclose(depois[ok] - antes[ok], 3.0 - 1.0, atol=1e-3)
+        self.assertEqual(p.atualizar_tx("ERM-01", {"altura_m": 12}), "perfil")
+        self.assertIsNot(p.calc["ERM-01"], calc)
+        self.assertEqual(p.atualizar_tx("ERM-01", {"wlan": {"5.8 GHz": {"abertura_vertical": 30}}}),
+                         "diagrama")
+
+    def test_calibracao_acha_o_desvio_conhecido(self):
+        import numpy as np
+        p = self._projeto()
+        rng = np.random.default_rng(2)
+        med = []
+        for nome in ("ERM-01", "ERB-01"):
+            c = p.calc[nome]
+            ang = rng.uniform(0, 2 * np.pi, 120); dist = rng.uniform(40, 400, 120)
+            xs, ys = c.xy[0] + dist * np.cos(ang), c.xy[1] + dist * np.sin(ang)
+            ab_v, incl, setor = p._params_antena(nome, "5.8 GHz")
+            est = p.base_db(nome, "5.8 GHz") - p._perda_nos_pontos(c, "5.8 GHz", xs, ys, ab_v, incl, setor)
+            for x, y, e in zip(xs, ys, est):
+                if np.isfinite(e) and e > -95:
+                    la, lo = _latlon_utm(x, y)
+                    med.append((nome, "5.8 GHz", x, y, float(e) + 5.0 + rng.normal(0, 2), la, lo))
+        p.medicoes = med
+        p._calibrar()
+        cal = p.resumo_calibracao()["5.8 GHz"]
+        self.assertTrue(cal["calibrado"])
+        self.assertAlmostEqual(cal["correcao_db"], 5.0, delta=0.6)
+        self.assertAlmostEqual(cal["rms_db"], 2.0, delta=0.6)
+        p.compor("a0", "5.8 GHz", ["ERM-01", "ERB-01"])
+        erro = p.medicoes_na_vista("a0")["erro"]
+        self.assertAlmostEqual(erro["vies_db"], 0.0, delta=0.6)    # já corrigido
+        p.usar_calibracao = False
+        p.compor("a0", "5.8 GHz", ["ERM-01", "ERB-01"])
+        self.assertAlmostEqual(p.medicoes_na_vista("a0")["erro"]["vies_db"], -5.0, delta=0.6)
+
+    def test_proposta_copia_a_erm_da_planilha_e_sai_na_planilha(self):
+        p = self._projeto()
+        la, lo = _latlon_utm(self.ox + 200, self.oy - 250)
+        nome = p.nova_proposta(la, lo)
+        t = p.txs[nome]
+        self.assertEqual(nome, "PROPOSTA-01")
+        self.assertEqual((t["altura_m"], t["wlan"]["5.8 GHz"]["ganho_dbi"],
+                          t["wlan"]["2.4 GHz"]["abertura_vertical"]), (6.0, 7.0, 25.0))
+        self.assertIn(nome, p.calc)
+        p.atualizar_tx("ERM-01", {"altura_m": 9.5, "wlan": {"2.4 GHz": {"ativa": False}}})
+        saida = self.tmp / "salva.csv"
+        p.salvar_planilha(saida)
+        txt = saida.read_text(encoding="utf-8-sig")
+        self.assertIn("mastro novo", txt)                     # a coluna a mais fica
+        q = self.cp.Projeto(self.tmp)
+        q.planilha = str(saida); q.mos = p.mos
+        q.carregar_planilha()
+        self.assertEqual(q.txs["ERM-01"]["altura_m"], 9.5)
+        self.assertFalse(q.txs["ERM-01"]["wlan"]["2.4 GHz"]["ativa"])
+        self.assertTrue(q.txs["ERM-01"]["wlan"]["5.8 GHz"]["ativa"])
+        self.assertTrue(q.txs[nome]["proposta"])
+        self.assertAlmostEqual(q.txs[nome]["lat"], la, places=6)
+        self.assertTrue(p.remover_tx(nome)); self.assertNotIn(nome, p.calc)
+        self.assertFalse(p.remover_tx("ERM-01"))              # só proposta sai
+
+    def test_reabrir_le_o_calculo_do_disco(self):
+        self._projeto()
+        import cobertura_estimada as ce
+        with mock.patch.object(ce, "_geometria", side_effect=AssertionError("recalculou")):
+            q = self._projeto()
+        self.assertEqual(set(q.calc), {"ERM-01", "ERB-01"})
+        # k = 4/3 gravado e relido sem perder casas: a chave não muda.
+        self.assertEqual(q.prm["k"], 4.0 / 3.0)
+
+    def test_servidor_local(self):
+        import json as _j
+        from urllib.request import urlopen, Request
+        from urllib.error import HTTPError
+        import cobertura_servidor as cs
+        p = self._projeto()
+        srv = cs.Servidor(p, dialogos=False)
+        srv.iniciar(); self.addCleanup(srv.parar)
+        self.assertEqual(srv.httpd.server_address[0], "127.0.0.1")   # só esta máquina
+
+        def get(rota):
+            with urlopen(srv.url + rota.lstrip("/"), timeout=10) as r:
+                return r.read(), r.headers.get("Content-Type")
+
+        def post(rota, corpo):
+            rq = Request(srv.url + rota.lstrip("/"), _j.dumps(corpo).encode(),
+                         {"Content-Type": "application/json"})
+            with urlopen(rq, timeout=30) as r:
+                return _j.loads(r.read())
+        est = _j.loads(get("/api/estado")[0])
+        self.assertTrue(est["carregado"])
+        self.assertEqual([t["nome"] for t in est["txs"]], ["ERM-01", "ERB-01"])
+        r = post("/api/compor", {"id": "a0", "banda": "5.8 GHz", "nomes": ["ERM-01"]})
+        png, tipo = get(f"/api/calor.png?id=a0&chave={r['chave']}&linha=1")
+        self.assertEqual((png[:8], tipo), (b"\x89PNG\r\n\x1a\n", "image/png"))
+        self.assertEqual(post("/api/tx", {"nome": "ERM-01", "campos": {"perda_cabo_db": 3}})["mudou"],
+                         "soma")
+        html, tipo = get("/")
+        self.assertIn(b"Cobertura Estimada", html); self.assertIn("text/html", tipo)
+        self.assertIn(b"api/compor", get("/static/app.js")[0])
+        for rota in ("/static/../cobertura_projeto.py", "/static/%2e%2e/cobertura_projeto.py"):
+            with self.assertRaises(HTTPError) as ctx:
+                get(rota)
+            self.assertEqual(ctx.exception.code, 404)
+
+    def test_pagina_funciona_sem_internet_e_sem_texto_de_ia(self):
+        import cobertura_servidor as cs
+        web = cs.pasta_web()
+        for n in ("index.html", "app.js", "app.css", "icone.svg"):
+            txt = (web / n).read_text(encoding="utf-8")
+            self.assertNotRegex(txt, r"https?://(?!www\.w3\.org/2000/svg)", n)
+        html = (web / "index.html").read_text(encoding="utf-8")
+        for proibido in ("Claude", "IA ", "inteligência artificial", "assistente"):
+            self.assertNotIn(proibido, html)
+
+    def test_altura_padrao_e_a_do_tipo(self):
+        # Sem altura na planilha: o rádio da ERM fica a 6 m e o da ERB a 8 m.
+        p = self.cp.Projeto(self.tmp)
+        self.assertEqual(p._editavel({"nome": "ERB-09"})["altura_m"], 8.0)
+        self.assertEqual(p._editavel({"nome": "ERM-31 PTP"})["altura_m"], 6.0)
+        self.assertEqual(p._editavel({"nome": "ERB-09", "altura_m": 12})["altura_m"], 12.0)
+
+    def test_build_do_programa_de_cobertura(self):
+        aqui = Path(__file__).resolve().parent
+        spec = (aqui / "build" / "cobertura_estimada.spec").read_text(encoding="utf-8")
+        fora = spec.split("excludes=")[1]
+        self.assertIn('"cobertura_web"', spec)
+        self.assertIn("../cobertura_app.py", spec)
+        self.assertIn("console=False", spec)
+        self.assertIn('"rajant_api"', fora)                   # não fala com rádio
+        self.assertNotIn('"tkinter"', fora)                   # janelas de arquivo
+        self.assertTrue((aqui / "build" / "cobertura.ico").is_file())
+        bat = (aqui / "build" / "gerar_exe_cobertura.bat").read_bytes()
+        self.assertIn(b"\r\n", bat)
+        for trecho in (b"--verificar", b"laspy[lazrs]", b"build\\cobertura_estimada.spec",
+                       b"instalar_cobertura.bat"):
+            self.assertIn(trecho, bat)
+        for n in ("gerar_exe_cobertura.bat", "instalar_cobertura.bat", "desinstalar_cobertura.bat"):
+            (aqui / "build" / n).read_bytes().decode("ascii")    # cmd não tropeça em acento
+
+    def test_verificar_grava_o_resultado_em_arquivo(self):
+        import cobertura_app as ca
+        alvo = self.tmp / "verificacao.txt"
+        rc = ca.verificar(str(alvo))
+        txt = alvo.read_text(encoding="utf-8")
+        self.assertIn("Verificação do Cobertura Estimada", txt)
+        self.assertIn("ok      página (cobertura_web)", txt)
+        self.assertIn("ok      GeoTIFF e coordenadas", txt)
+        self.assertEqual(rc, 1 if "PROBLEMAS" in txt else 0)
+
+    def test_pasta_de_dados_fora_da_pasta_do_programa(self):
+        import cobertura_app as ca
+        self.assertEqual(ca.pasta_dados(["--dados", str(self.tmp)]), self.tmp.resolve())
+        with mock.patch.object(ca.sys, "frozen", True, create=True), \
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(self.tmp)}):
+            os.environ.pop("COBERTURA_DADOS", None)
+            self.assertEqual(ca.pasta_dados([]), self.tmp / "CoberturaEstimada")
+
+    def test_programa_de_cobertura_nunca_fala_com_radio(self):
+        aqui = Path(__file__).resolve().parent
+        for f in ("cobertura_estimada.py", "cobertura_projeto.py", "cobertura_servidor.py",
+                  "cobertura_app.py"):
+            src = (aqui / f).read_text(encoding="utf-8")
+            for proibido in ("runTask", "Breadcrumb(", "rajant_api"):
+                self.assertNotIn(proibido, src, f)
 
 
 if __name__ == "__main__":

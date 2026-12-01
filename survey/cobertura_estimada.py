@@ -57,6 +57,10 @@ PADROES = {
     "abertura_vertical_graus": 0.0,
     "inclinacao_graus": 0.0,          # para baixo é positivo
     "atenuacao_vertical_max_db": 20.0,
+    # Em volta do mastro, a superfície do LAS é a própria torre ou o
+    # contêiner da ERM: não é obstáculo para a antena que está em cima.
+    "raio_livre_mastro_m": 6.0,
+    "requisito_dbm": -75.0,           # a linha branca e o "acima de" das contas
 }
 FREQ_MHZ = {"2.4 GHz": 2437.0, "5.8 GHz": 5785.0}
 COLUNAS_INFRA = ["nome", "lat", "lon", "altura_m", "potencia_dbm",
@@ -64,7 +68,7 @@ COLUNAS_INFRA = ["nome", "lat", "lon", "altura_m", "potencia_dbm",
                  "ganho_24_dbi", "ganho_58_dbi", "perda_cabo_db", "banda",
                  "azimute", "abertura", "abertura_vertical",
                  "abertura_vertical_24", "abertura_vertical_58", "inclinacao",
-                 "proposta"]
+                 "proposta", "ativa"]
 # Colunas de uma banda só, e a banda de cada uma. Valem mais que a coluna
 # geral da mesma grandeza: uma antena dual band tem ganho e abertura
 # vertical diferentes em 2,4 e 5 GHz (a Rajant RFI-2450-5-7-NM: 5 dBi e
@@ -150,12 +154,20 @@ def _crs_do_las(header):
 
 
 def ler_terreno_las(caminho, celula_m=None, crs=None, max_celulas=40e6):
-    """A grade do terreno de um LAS/LAZ: o ponto mais alto de cada célula.
+    """As duas grades do terreno de um LAS/LAZ:
+
+      z     o ponto MAIS ALTO de cada célula (superfície): o que barra o
+            sinal — crista, pilha, prédio, árvore;
+      chao  o CHÃO de cada célula: o ponto mais baixo dos classificados
+            como solo (classe 2), ou de todos, se o LAS não classifica.
+            É dele que se mede a altura da antena e a do veículo: medida
+            da superfície, a torre da própria ERM ou um caminhão parado
+            no levantamento somavam a altura deles à da antena.
 
     Lido em pedaços: um LAS de centenas de milhões de pontos não cabe na
     memória de uma vez. O resultado fica em `fundo_cache/`.
 
-    Devolve {"z" (linhas × colunas, norte em cima, NaN sem ponto),
+    Devolve {"z", "chao" (linhas × colunas, norte em cima, NaN sem ponto),
     "transform", "crs", "arquivo", "caminho"}."""
     import numpy as np
     from affine import Affine
@@ -165,11 +177,12 @@ def ler_terreno_las(caminho, celula_m=None, crs=None, max_celulas=40e6):
     if not p.exists():
         raise RuntimeError(f"LAS não encontrado: {p}")
     celula_m = float(celula_m or PADROES["celula_m"])
-    cache = rm._cache_imagem(p, "terreno", celula_m).with_suffix(".npz")
+    cache = rm._cache_imagem(p, "terreno2", celula_m).with_suffix(".npz")
     if cache.exists():
         try:
             z = np.load(cache, allow_pickle=False)
-            return {"z": z["z"], "transform": Affine(*z["transform"].tolist()),
+            return {"z": z["z"], "chao": z["chao"],
+                    "transform": Affine(*z["transform"].tolist()),
                     "crs": CRS.from_wkt(str(z["crs"])), "arquivo": p.name,
                     "caminho": str(p.resolve())}
         except Exception:
@@ -194,33 +207,55 @@ def ler_terreno_las(caminho, celula_m=None, crs=None, max_celulas=40e6):
         nx = max(1, int(math.ceil((x1 - x0) / cel)))
         ny = max(1, int(math.ceil((y1 - y0) / cel)))
         z = np.full(ny * nx, -np.inf, dtype=np.float64)
+        solo = np.full(ny * nx, np.inf, dtype=np.float64)     # mínimo da classe 2
+        baixo = np.full(ny * nx, np.inf, dtype=np.float64)    # mínimo de todos
+        tem_solo = False
+
+        def _acumula(dest, idx, vals, fn, red):
+            ordem = np.argsort(idx, kind="stable")
+            i2, v2 = idx[ordem], vals[ordem]
+            u, ini = np.unique(i2, return_index=True)
+            dest[u] = fn(dest[u], red.reduceat(v2, ini))
+
         for pts in f.chunk_iterator(2_000_000):
             xs = np.asarray(pts.x); ys = np.asarray(pts.y)
             zs = np.asarray(pts.z)
+            cl = None
             try:
                 cl = np.asarray(pts.classification)
                 ok = (cl != 7) & (cl != 18)
-                xs, ys, zs = xs[ok], ys[ok], zs[ok]
+                xs, ys, zs, cl = xs[ok], ys[ok], zs[ok], cl[ok]
             except Exception:
-                pass
+                cl = None
             if not len(xs):
                 continue
             c = np.clip(((xs - x0) / cel).astype(np.int64), 0, nx - 1)
             l = np.clip(((y1 - ys) / cel).astype(np.int64), 0, ny - 1)
             idx = l * nx + c
-            ordem = np.argsort(idx, kind="stable")
-            idx, zs = idx[ordem], zs[ordem]
-            u, ini = np.unique(idx, return_index=True)
-            z[u] = np.maximum(z[u], np.maximum.reduceat(zs, ini))
+            _acumula(z, idx, zs, np.maximum, np.maximum)
+            _acumula(baixo, idx, zs, np.minimum, np.minimum)
+            if cl is not None:
+                g = cl == 2
+                if g.any():
+                    tem_solo = True
+                    _acumula(solo, idx[g], zs[g], np.minimum, np.minimum)
     z = z.reshape(ny, nx)
     z[~np.isfinite(z)] = np.nan
     z = _fechar_buracos(z, 3)
+    chao = (solo if tem_solo else baixo).reshape(ny, nx)
+    chao[~np.isfinite(chao)] = np.nan
+    # Debaixo de prédio, pilha de equipamento ou copa fechada não há ponto
+    # de solo: a célula pega o chão mais próximo (até 30 células). O que
+    # sobrar fica com a superfície — melhor que sem chão nenhum.
+    chao = _fechar_buracos(chao, 30)
+    chao = np.where(np.isfinite(chao), np.fmin(chao, z), z)
     tr = Affine(cel, 0, x0, 0, -cel, y1)
-    out = {"z": z.astype("float32"), "transform": tr, "crs": crs_las,
-           "arquivo": p.name, "caminho": str(p.resolve())}
+    out = {"z": z.astype("float32"), "chao": chao.astype("float32"), "transform": tr,
+           "crs": crs_las, "arquivo": p.name, "caminho": str(p.resolve())}
     try:
         cache.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(cache, z=out["z"], transform=np.array(tuple(tr)[:6]),
+        np.savez_compressed(cache, z=out["z"], chao=out["chao"],
+                            transform=np.array(tuple(tr)[:6]),
                             crs=np.array(crs_las.to_wkt()))
     except Exception:
         pass
@@ -342,22 +377,32 @@ def mosaico(caminhos, celula_m=None, max_celulas=40e6, crs_de=None):
     nx, ny = int(math.ceil((x1 - x0) / cel)), int(math.ceil((y1 - y0) / cel))
     tr = Affine(cel, 0, x0, 0, -cel, y1)
     z = np.full((ny, nx), np.nan, dtype="float32")
+    chao = np.full((ny, nx), np.nan, dtype="float32")
     for t in ts:
-        tmp = np.full((ny, nx), np.nan, dtype="float32")
-        warp.reproject(t["z"], tmp, src_transform=t["transform"], src_crs=t["crs"],
-                       dst_transform=tr, dst_crs=crs, src_nodata=np.nan,
-                       dst_nodata=np.nan, resampling=Resampling.bilinear)
-        z = np.where(np.isfinite(z), np.fmax(z, tmp), tmp)
-    return {"z": z, "transform": tr, "crs": crs,
-            "arquivos": [t["arquivo"] for t in ts]}
+        for nome, dest in (("z", z), ("chao", chao)):
+            src = t.get(nome)
+            if src is None:
+                src = t["z"]
+            tmp = np.full((ny, nx), np.nan, dtype="float32")
+            warp.reproject(src, tmp, src_transform=t["transform"], src_crs=t["crs"],
+                           dst_transform=tr, dst_crs=crs, src_nodata=np.nan,
+                           dst_nodata=np.nan, resampling=Resampling.bilinear)
+            dest[...] = np.where(np.isfinite(dest), np.fmax(dest, tmp), tmp)
+    return {"z": z, "chao": np.where(np.isfinite(chao), np.fmin(chao, z), z),
+            "transform": tr, "crs": crs, "arquivos": [t["arquivo"] for t in ts],
+            "caminhos": [t["caminho"] for t in ts]}
 
 
-def _z_no_ponto(mos, x, y):
+def _z_no_ponto(mos, x, y, campo="chao"):
+    """A cota em (x, y): do chão (padrão) ou da superfície (`campo="z"`)."""
+    grade = mos.get(campo)
+    if grade is None:
+        grade = mos["z"]
     tr = mos["transform"]
     c, l = ~tr * (x, y)
     c, l = int(c), int(l)
-    if 0 <= l < mos["z"].shape[0] and 0 <= c < mos["z"].shape[1]:
-        v = float(mos["z"][l, c])
+    if 0 <= l < grade.shape[0] and 0 <= c < grade.shape[1]:
+        v = float(grade[l, c])
         return v if math.isfinite(v) else None
     return None
 
@@ -421,6 +466,8 @@ def ler_infraestrutura(caminho):
             "abertura_vertical": _num(r.get("abertura_vertical")),
             "inclinacao": _num(r.get("inclinacao")),
             "proposta": (r.get("proposta") or "").lower() in ("sim", "s", "1", "x", "yes"),
+            # Vazio = ativa. "não" tira a ERB/ERM do cálculo sem apagar a linha.
+            "ativa": (r.get("ativa") or "").strip().lower() not in ("não", "nao", "n", "0", "no"),
         })
     return linhas
 
@@ -548,14 +595,15 @@ def transmissores(malha=None, infra=None, prm=None):
             "azimute": l.get("azimute"), "abertura": l.get("abertura"),
             "abertura_vertical": l.get("abertura_vertical"),
             "inclinacao": l.get("inclinacao"),
-            "proposta": l.get("proposta", False)})
+            "proposta": l.get("proposta", False), "ativa": l.get("ativa", True)})
         vistos.add(_chave(l["nome"]))
     for k, m in da_malha.items():
         if k not in vistos:
             out.append(dict(m, altura_m=None, ganho_dbi=None, ganho_banda={},
                             abertura_v_banda={}, perda_cabo_db=None,
                             bandas=None, azimute=None, abertura=None,
-                            abertura_vertical=None, inclinacao=None, proposta=False))
+                            abertura_vertical=None, inclinacao=None, proposta=False,
+                            ativa=True))
     return out
 
 
@@ -575,9 +623,10 @@ def perda_difracao_db(nu):
 def _geometria(mos, tx_xy, h_tx, prm):
     """O perfil radial a partir da ERB/ERM: para cada ponto (raio,
     distância), as duas cristas que mais barram o caminho até o veículo
-    (Deygout): a dominante vista da antena e, entre ela e o veículo, a
-    dominante vista da primeira. Numa cava, o sinal costuma passar por
-    mais de uma bancada. Não depende da banda — é calculado uma vez por
+    (Deygout): o horizonte da antena e, entre ele e o veículo, o
+    horizonte visto do topo dele. A de maior ν é a principal; a outra é
+    medida em relação a ela. Numa cava, o sinal costuma passar por mais
+    de uma bancada. Não depende da banda — é calculado uma vez por
     ERB/ERM."""
     import numpy as np
     cel = abs(mos["transform"].a)
@@ -586,64 +635,127 @@ def _geometria(mos, tx_xy, h_tx, prm):
     n_rad = int(min(3600, max(360, math.ceil(2 * math.pi * R / (2 * cel)))))
     ang = np.arange(n_rad) * (2 * math.pi / n_rad)
     d = (np.arange(1, K + 1) * cel).astype("float64")
-    xs = tx_xy[0] + np.cos(ang)[:, None] * d[None, :]
-    ys = tx_xy[1] + np.sin(ang)[:, None] * d[None, :]
-    c = ((xs - mos["transform"].c) / mos["transform"].a).astype(np.int64)
-    l = ((ys - mos["transform"].f) / mos["transform"].e).astype(np.int64)
+    tr = mos["transform"]
     ny, nx = mos["z"].shape
+    # floor, não int(): −0,5 (meia célula fora da grade) truncava para 0 e
+    # o ponto fora do terreno lia a borda.
+    c = np.floor((tx_xy[0] - tr.c + np.cos(ang)[:, None] * d[None, :]) / tr.a).astype(np.int32)
+    l = np.floor((tx_xy[1] - tr.f + np.sin(ang)[:, None] * d[None, :]) / tr.e).astype(np.int32)
     dentro = (c >= 0) & (c < nx) & (l >= 0) & (l < ny)
-    z = np.full(xs.shape, np.nan, dtype="float64")
-    z[dentro] = mos["z"][l[dentro], c[dentro]]
-    del xs, ys, c, l, dentro
+    pos = np.where(dentro, l.astype(np.int64) * nx + c, 0)
+    del c, l
+    sup = mos["z"].ravel()
+    chao = (mos.get("chao") if mos.get("chao") is not None else mos["z"]).ravel()
     # Curvatura: o terreno "desce" d²/(2kR) visto da antena.
-    z_eff = z - d[None, :] ** 2 / (2 * prm["k"] * 6371000.0)
-    ok = np.isfinite(z_eff)
-    ar = np.arange(K)[None, :]
+    curva = (d ** 2 / (2 * prm["k"] * 6371000.0))[None, :]
+    z_eff = np.where(dentro, sup[pos], np.nan) - curva          # obstáculos
+    zc_eff = np.where(dentro, chao[pos], np.nan) - curva        # chão
+    del pos, dentro
+    # Em volta do mastro a superfície é a própria torre, o contêiner, o
+    # reboque da ERM: não barra a antena que está em cima deles.
+    livre = d <= float(prm.get("raio_livre_mastro_m", 6.0))
+    if livre.any():
+        z_eff[:, livre] = zc_eff[:, livre]
+    ok = np.isfinite(z_eff) & np.isfinite(zc_eff)
+    ar = np.arange(K, dtype=np.int32)[None, :]
     # ── 1ª crista: a de maior inclinação vista da antena ──
     s_ = np.where(ok, (z_eff - h_tx) / d[None, :], -np.inf)
     cm = np.maximum.accumulate(s_, axis=1)
     J = np.maximum.accumulate(np.where(s_ >= cm, ar, 0), axis=1)
+    del s_
     M_ant = np.concatenate([np.full((n_rad, 1), -np.inf), cm[:, :-1]], axis=1)
-    J_ant = np.concatenate([np.zeros((n_rad, 1), dtype=np.int64), J[:, :-1]], axis=1)
-    h_rx = z_eff + prm["altura_rx_m"]
+    del cm
+    J_ant = np.concatenate([np.zeros((n_rad, 1), dtype=J.dtype), J[:, :-1]], axis=1)
+    del J
+    # A antena do veículo fica `altura_rx_m` acima do CHÃO.
+    h_rx = zc_eff + prm["altura_rx_m"]
+    del zc_eff
     s_rx = (h_rx - h_tx) / d[None, :]
     d1 = (J_ant + 1) * cel
     d2 = np.maximum(d[None, :] - d1, cel)
     # ν sem o comprimento de onda: ν = h·sqrt(2/λ·(1/d1 + 1/d2)).
     nu1 = np.where(np.isfinite(M_ant),
                    d1 * (M_ant - s_rx) * np.sqrt(2 * (1 / d1 + 1 / d2)), -np.inf)
-    # ── 2ª crista: entre a 1ª e o veículo, a de maior inclinação vista
-    # do topo da 1ª. Os pontos com a mesma 1ª crista formam um trecho
-    # contínuo do raio; o máximo acumulado recomeça a cada trecho.
+    del M_ant, d1, d2
+    # ── 2ª crista: entre a 1ª e o veículo ──
+    # O candidato é o horizonte visto do topo da 1ª (a maior inclinação a
+    # partir dela). Só que a inclinação favorece o que está PERTO da 1ª: no
+    # muro de topo plano, o canto de trás do próprio muro (a 20 m) esconde
+    # outro muro igual mais adiante; numa borda de cava, uma leira logo
+    # depois da crista esconde a pilha no meio do caminho. Por isso o
+    # horizonte é procurado a partir de três distâncias mínimas da 1ª
+    # (10, 30 e 100 m) e fica o candidato que mais barra a linha topo da
+    # 1ª → veículo (maior ν), que é a escolha do Deygout.
+    # Os pontos com a mesma 1ª crista formam um trecho contínuo do raio; o
+    # máximo acumulado recomeça a cada trecho.
     zm = np.take_along_axis(np.where(ok, z_eff, -1e6), J_ant, axis=1)
     dm = d[J_ant]
-    # Pelo menos 30 m depois da 1ª: o topo plano da própria crista (a
-    # berma) não é uma segunda crista.
-    sep = max(30.0, 3 * cel)
-    t = np.where(ok & (d[None, :] - dm >= sep),
-                 (z_eff - zm) / np.maximum(d[None, :] - dm, cel), -np.inf)
     muda = np.concatenate([np.ones((n_rad, 1), bool), J_ant[:, 1:] != J_ant[:, :-1]], axis=1)
+    del J_ant
+    # float64: G·grupo chega a 1e8 e o float32 perderia a inclinação.
     grp = np.cumsum(muda, axis=1).astype("float64")
     G = 1e5
-    tt = np.clip(np.where(np.isfinite(t), t, -4e4), -4e4, 4e4) + G * grp
-    cmg = np.maximum.accumulate(tt, axis=1)
-    J2 = np.maximum.accumulate(np.where(tt >= cmg, ar, 0), axis=1)
-    mesmo = ~muda
-    T_ant = np.concatenate([np.full((n_rad, 1), -np.inf), cmg[:, :-1]], axis=1) - G * grp
-    T_ant = np.where(mesmo & (T_ant > -3.9e4), T_ant, -np.inf)
-    J2_ant = np.concatenate([np.zeros((n_rad, 1), dtype=np.int64), J2[:, :-1]], axis=1)
-    d_j2 = (J2_ant + 1) * cel
     t_rx = (h_rx - zm) / np.maximum(d[None, :] - dm, cel)
+    nu2 = np.full((n_rad, K), -np.inf)
+    T_ant = np.full((n_rad, K), -np.inf)
+    d_j2 = np.full((n_rad, K), cel)
+    # 10 m (3 células) no mínimo: a crista arredondada ocupa algumas
+    # células, e a vizinha dela não é outra crista.
+    for sep in sorted({max(10.0, 3 * cel), max(30.0, 3 * cel), max(100.0, 3 * cel)}):
+        t = np.where(ok & (d[None, :] - dm >= sep),
+                     (z_eff - zm) / np.maximum(d[None, :] - dm, cel), -np.inf)
+        tt = np.clip(np.where(np.isfinite(t), t, -4e4), -4e4, 4e4) + G * grp
+        del t
+        cmg = np.maximum.accumulate(tt, axis=1)
+        J2 = np.maximum.accumulate(np.where(tt >= cmg, ar, 0), axis=1)
+        del tt
+        T_c = np.concatenate([np.full((n_rad, 1), -np.inf), cmg[:, :-1]], axis=1) - G * grp
+        del cmg
+        T_c = np.where(~muda & (T_c > -3.9e4), T_c, -np.inf)
+        dj_c = (np.concatenate([np.zeros((n_rad, 1), dtype=J2.dtype), J2[:, :-1]], axis=1) + 1) * cel
+        del J2
+        a1 = np.maximum(dj_c - dm, cel)
+        a2 = np.maximum(d[None, :] - dj_c, cel)
+        nu_c = np.where(np.isfinite(T_c), a1 * (T_c - t_rx) * np.sqrt(2 * (1 / a1 + 1 / a2)),
+                        -np.inf)
+        del a1, a2
+        melhor = nu_c > nu2
+        nu2 = np.where(melhor, nu_c, nu2)
+        T_ant = np.where(melhor, T_c, T_ant)
+        d_j2 = np.where(melhor, dj_c, d_j2)
+        del nu_c, T_c, dj_c, melhor
+    del z_eff, muda, grp, t_rx
+    tem2 = np.isfinite(T_ant)
     a1 = np.maximum(d_j2 - dm, cel)
-    a2 = np.maximum(d[None, :] - d_j2, cel)
-    nu2 = np.where(np.isfinite(T_ant),
-                   a1 * (T_ant - t_rx) * np.sqrt(2 * (1 / a1 + 1 / a2)), -np.inf)
-    d3 = np.sqrt(d[None, :] ** 2 + (h_rx - h_tx) ** 2)
+    # ── Deygout com as duas: a de maior ν é a principal ──
+    # A 1ª (o horizonte da antena) nem sempre é a que mais barra: depois de
+    # uma borda baixa pode vir uma pilha mais alta. Medir a 2ª a partir do
+    # topo da 1ª, aí, somava ~15 dB a mais que o Deygout e o Bullington.
+    # Quando a 2ª tem o maior ν, ela vira a principal (em relação à linha
+    # antena → veículo) e a 1ª é medida em relação à linha antena → topo da
+    # 2ª. O ν não depende da banda (só o fator 1/√λ), então a escolha é
+    # uma só para as duas.
+    zB = np.where(tem2, zm + np.where(tem2, T_ant, 0.0) * a1, 0.0)
+    del T_ant, a1
+    D = d[None, :]
+    hB = zB - (h_tx + s_rx * d_j2)
+    nuB1 = np.where(tem2, hB * np.sqrt(2 * (1 / d_j2 + 1 / np.maximum(D - d_j2, cel))), -np.inf)
+    del hB, s_rx
+    hA2 = zm - (h_tx + (zB - h_tx) * dm / d_j2)
+    nuA2 = np.where(tem2, hA2 * np.sqrt(2 * (1 / dm + 1 / np.maximum(d_j2 - dm, cel))), -np.inf)
+    del hA2, zB, d_j2, dm, zm
+    troca = tem2 & (nuB1 > nu1)
+    nu1 = np.where(troca, nuB1, nu1)
+    nu2 = np.where(troca, nuA2, nu2)
+    del nuB1, nuA2, troca, tem2
+    dz = h_rx - h_tx
+    del h_rx
+    d3 = np.sqrt(d[None, :] ** 2 + dz ** 2)
     # Desnível antena → veículo (negativo: o veículo está abaixo), para o
     # diagrama vertical da antena.
-    dz = (h_rx - h_tx).astype("float32")
-    return {"n_rad": n_rad, "K": K, "cel": cel, "d3": d3, "nu1": nu1, "nu2": nu2,
-            "ok": ok, "ang": ang, "dz": dz}
+    return {"n_rad": n_rad, "K": K, "cel": cel, "d3": d3,
+            "nu1": nu1.astype("float32"), "nu2": nu2.astype("float32"),
+            "ok": ok, "ang": ang, "dz": dz.astype("float32")}
 
 
 def perda_vertical_db(elevacao_graus, abertura, inclinacao=0.0, maximo=20.0):
@@ -655,23 +767,46 @@ def perda_vertical_db(elevacao_graus, abertura, inclinacao=0.0, maximo=20.0):
     return np.minimum(12.0 * (desvio / float(abertura)) ** 2, float(maximo))
 
 
+def perda_caminho_db(geo, f_mhz):
+    """Espaço livre + difração (Deygout, duas cristas), em dB, em cada
+    ponto do polar; NaN onde não há terreno. Não depende de potência,
+    ganho nem diagrama da antena — por isso fica guardada: mudar esses
+    só soma ou subtrai, sem refazer o perfil."""
+    import numpy as np
+    raiz = math.sqrt(299.792458 / f_mhz)
+    fspl = 20 * np.log10(geo["d3"]) + (20 * math.log10(f_mhz) - 27.55)
+    nu1 = geo["nu1"] / raiz
+    # A 2ª crista só conta quando a 1ª bloqueia de fato (Deygout).
+    perda = (fspl + perda_difracao_db(nu1)
+             + np.where(nu1 > 0, perda_difracao_db(geo["nu2"] / raiz), 0.0))
+    return np.where(geo["ok"], perda, np.nan).astype("float32")
+
+
+def elevacao_graus(geo):
+    """O ângulo da antena da ERB/ERM até a do veículo (negativo: abaixo)."""
+    import numpy as np
+    with np.errstate(invalid="ignore"):
+        e = np.degrees(np.arcsin(np.clip(geo["dz"] / geo["d3"], -1, 1)))
+    return np.where(geo["ok"], e, np.nan).astype("float32")
+
+
+def perda_setor_db(rumo_graus, azimute, abertura, maximo=20.0):
+    """Antena setorial no plano horizontal: 12·(desvio/abertura)², até
+    `maximo`. Rumo e azimute em graus a partir do norte, sentido horário."""
+    import numpy as np
+    dif = np.abs((np.asarray(rumo_graus, dtype="float64") - azimute + 180.0) % 360.0 - 180.0)
+    return np.minimum(12.0 * (dif / float(abertura)) ** 2, float(maximo))
+
+
 def _rssi_polar(geo, f_mhz, base_db, azimute=None, abertura=None,
                 abertura_v=None, inclinacao=0.0, max_v=20.0):
     import numpy as np
-    raiz = math.sqrt(299.792458 / f_mhz)
-    fspl = 20 * np.log10(geo["d3"]) + 20 * math.log10(f_mhz) - 27.55
-    nu1 = geo["nu1"] / raiz
-    # A 2ª crista só conta quando a 1ª bloqueia de fato (Deygout).
-    perda = perda_difracao_db(nu1) + np.where(nu1 > 0, perda_difracao_db(geo["nu2"] / raiz), 0.0)
-    rssi = base_db - fspl - perda
+    rssi = base_db - perda_caminho_db(geo, f_mhz)
     if azimute is not None and abertura:
         rumo = (90.0 - np.degrees(geo["ang"])) % 360.0
-        dif = np.abs((rumo - azimute + 180.0) % 360.0 - 180.0)
-        rssi = rssi - np.minimum(12.0 * (dif / abertura) ** 2, 20.0)[:, None]
+        rssi = rssi - perda_setor_db(rumo, azimute, abertura)[:, None]
     if abertura_v and "dz" in geo:
-        with np.errstate(invalid="ignore"):
-            elev = np.degrees(np.arcsin(np.clip(geo["dz"] / geo["d3"], -1, 1)))
-        rssi = rssi - perda_vertical_db(elev, abertura_v, inclinacao, max_v)
+        rssi = rssi - perda_vertical_db(elevacao_graus(geo), abertura_v, inclinacao, max_v)
     return np.where(geo["ok"], rssi, np.nan).astype("float32")
 
 
@@ -687,75 +822,113 @@ def _no_polar(geo, tx_xy, xs, ys, polar):
     return np.where(d <= geo["K"] * geo["cel"], v, np.nan)
 
 
-def calcular(mos, txs, bandas, prm, medidas=None, aviso=None):
+def posicao_da_antena(mos, tx, prm):
+    """(xy no sistema do terreno, cota da antena, altura usada) ou o motivo
+    por que a ERB/ERM fica de fora (texto)."""
+    from rasterio import warp
+    if tx.get("lat") is None or tx.get("lon") is None:
+        return "sem posição"
+    xs, ys = warp.transform("EPSG:4326", mos["crs"], [tx["lon"]], [tx["lat"]])
+    xy = (xs[0], ys[0])
+    altura = tx.get("altura_m") if tx.get("altura_m") is not None else prm["altura_tx_m"]
+    z0 = _z_no_ponto(mos, *xy)
+    if z0 is None:
+        if tx.get("alt") is None:
+            return "fora do terreno e sem altitude do GPS"
+        return xy, float(tx["alt"]), altura        # o GPS já está na antena
+    return xy, z0 + altura, altura
+
+
+def linhas_de_calculo(n_tarefas=None):
+    """Quantas ERB/ERM calcular ao mesmo tempo. O numpy solta o GIL nas
+    contas grandes: com 4 núcleos, 4 linhas fazem 3,3× mais rápido. Cada
+    uma ocupa ~460 MB enquanto calcula (raio de 3 km, célula de 3 m); o
+    teto de 4 segura a memória em ~1,9 GB."""
+    import os
+    n = max(1, min(4, os.cpu_count() or 1))
+    return max(1, min(n, n_tarefas or n))
+
+
+def calcular(mos, txs, bandas, prm, medidas=None, aviso=None, progresso=None):
     """O sinal de CADA ERB/ERM, por banda, em coordenadas polares em volta
-    dela (sem calibração).
+    dela (sem calibração). Várias ERB/ERM ao mesmo tempo (ver
+    `linhas_de_calculo`); o resultado sai na ordem de `txs`.
 
     `medidas`: [(nome, banda, x, y, RSSI medido, …)] — o estimado em cada
-    uma volta junto, para a calibração.
+    uma volta junto, para a calibração. `progresso(feitas, total, nome)`.
 
     Devolve ({nome: {"xy", "geo", banda: polar}}, [(nome, banda, medido,
     estimado)], usadas)."""
-    import numpy as np
-    from rasterio import warp
+    from concurrent.futures import ThreadPoolExecutor
     aviso = aviso or (lambda t: None)
     polares, pares, usados = {}, [], []
     por_tx = {}
     for m in medidas or []:
         por_tx.setdefault(_chave(m[0]), []).append(m)
+    fila = []
     for tx in txs:
-        if tx.get("lat") is None or tx.get("lon") is None:
-            aviso(f"  · {tx['nome']}: sem posição, fora da estimativa")
+        if tx.get("ativa") is False:
+            aviso(f"  · {tx['nome']}: desligada na planilha")
             continue
-        xs, ys = warp.transform("EPSG:4326", mos["crs"], [tx["lon"]], [tx["lat"]])
-        xy = (xs[0], ys[0])
-        altura = tx.get("altura_m") if tx.get("altura_m") is not None else prm["altura_tx_m"]
-        z0 = _z_no_ponto(mos, *xy)
-        if z0 is None:
-            if tx.get("alt") is None:
-                aviso(f"  · {tx['nome']}: fora do terreno e sem altitude do GPS, "
-                      f"fora da estimativa")
-                continue
-            h_tx = float(tx["alt"])            # o GPS já está na antena
-        else:
-            h_tx = z0 + altura
-        geo = _geometria(mos, xy, h_tx, prm)
-        incl = (tx["inclinacao"] if tx.get("inclinacao") is not None
-                else prm.get("inclinacao_graus", 0.0))
-        # Por banda: o deck escreve o que foi usado em cada uma.
-        ganho_usado, ab_usada = {}, {}
-        usados.append(dict(tx, altura_usada=altura,
-                           altura_padrao=tx.get("altura_m") is None,
-                           ganho_usado=ganho_usado, abertura_v_usada=ab_usada,
-                           inclinacao_usada=incl))
-        info = {"xy": xy, "geo": {k: geo[k] for k in ("n_rad", "K", "cel")}}
-        for b in bandas:
-            if tx.get("bandas") and b not in tx["bandas"]:
-                continue
-            pot = (tx.get("potencia") or {}).get(b, prm["potencia_dbm"])
-            ganho = _da_banda(tx, "ganho_banda", "ganho_dbi", b, prm["ganho_tx_dbi"])
-            ab_v = _da_banda(tx, "abertura_v_banda", "abertura_vertical", b,
-                             prm.get("abertura_vertical_graus") or None)
-            ganho_usado[b] = ganho
-            if ab_v:
-                ab_usada[b] = ab_v
-            base = (pot + ganho
-                    + prm["ganho_rx_dbi"]
-                    - (tx["perda_cabo_db"] if tx.get("perda_cabo_db") is not None
-                       else prm["perda_cabo_db"]))
-            polar = _rssi_polar(geo, FREQ_MHZ.get(b, 5785.0), base,
-                                tx.get("azimute"), tx.get("abertura"), ab_v, incl,
-                                prm.get("atenuacao_vertical_max_db", 20.0))
-            ms = [m for m in por_tx.get(_chave(tx["nome"]), []) if m[1] == b]
-            if ms:
-                est = _no_polar(info["geo"], xy, [m[2] for m in ms], [m[3] for m in ms], polar)
-                pares += [(tx["nome"], b, m[4], float(e)) for m, e in zip(ms, est)
-                          if math.isfinite(e)]
-            # float16 basta (décimo de dB) e é metade da memória.
-            info[b] = polar.astype("float16")
-        del geo
-        polares[tx["nome"]] = info
+        pos = posicao_da_antena(mos, tx, prm)
+        if isinstance(pos, str):
+            aviso(f"  · {tx['nome']}: {pos}, fora da estimativa")
+            continue
+        fila.append((tx, pos))
+
+    def _um(item):
+        tx, (xy, h_tx, altura) = item
+        return _calcular_um(mos, tx, xy, h_tx, altura, bandas, prm,
+                            por_tx.get(_chave(tx["nome"]), []))
+
+    with ThreadPoolExecutor(linhas_de_calculo(len(fila))) as ex:
+        for k, (info, usado, pares_tx) in enumerate(ex.map(_um, fila), start=1):
+            usados.append(usado)
+            pares += pares_tx
+            polares[usado["nome"]] = info
+            if progresso:
+                progresso(k, len(fila), usado["nome"])
     return polares, pares, usados
+
+
+def _calcular_um(mos, tx, xy, h_tx, altura, bandas, prm, ms_tx):
+    """O polar de uma ERB/ERM em cada banda (ver `calcular`)."""
+    pares = []
+    geo = _geometria(mos, xy, h_tx, prm)
+    incl = (tx["inclinacao"] if tx.get("inclinacao") is not None
+            else prm.get("inclinacao_graus", 0.0))
+    # Por banda: o deck escreve o que foi usado em cada uma.
+    ganho_usado, ab_usada = {}, {}
+    usado = dict(tx, altura_usada=altura, altura_padrao=tx.get("altura_m") is None,
+                 ganho_usado=ganho_usado, abertura_v_usada=ab_usada,
+                 inclinacao_usada=incl)
+    info = {"xy": xy, "geo": {k: geo[k] for k in ("n_rad", "K", "cel")}}
+    for b in bandas:
+        if tx.get("bandas") and b not in tx["bandas"]:
+            continue
+        pot = (tx.get("potencia") or {}).get(b, prm["potencia_dbm"])
+        ganho = _da_banda(tx, "ganho_banda", "ganho_dbi", b, prm["ganho_tx_dbi"])
+        ab_v = _da_banda(tx, "abertura_v_banda", "abertura_vertical", b,
+                         prm.get("abertura_vertical_graus") or None)
+        ganho_usado[b] = ganho
+        if ab_v:
+            ab_usada[b] = ab_v
+        base = (pot + ganho
+                + prm["ganho_rx_dbi"]
+                - (tx["perda_cabo_db"] if tx.get("perda_cabo_db") is not None
+                   else prm["perda_cabo_db"]))
+        polar = _rssi_polar(geo, FREQ_MHZ.get(b, 5785.0), base,
+                            tx.get("azimute"), tx.get("abertura"), ab_v, incl,
+                            prm.get("atenuacao_vertical_max_db", 20.0))
+        ms = [m for m in ms_tx if m[1] == b]
+        if ms:
+            est = _no_polar(info["geo"], xy, [m[2] for m in ms], [m[3] for m in ms], polar)
+            pares += [(tx["nome"], b, m[4], float(e)) for m, e in zip(ms, est)
+                      if math.isfinite(e)]
+        # float16 basta (décimo de dB) e é metade da memória.
+        info[b] = polar.astype("float16")
+    del geo
+    return info, usado, pares
 
 
 def grade_de(mos, info, banda, correcao=0.0, destino=None):
@@ -927,6 +1100,56 @@ def fundo_do_terreno(area, mos, margem=0.06, max_px=3000):
             "transform": tr, "crs": mos["crs"], "arquivo": "relevo do LAS"}
 
 
+def fundo_do_conjunto(areas, mos, max_px=1800, margem=0.04):
+    """O fundo da vista de TODAS as áreas: o relevo sombreado do LAS na
+    extensão delas, com a imagem de cada área por cima, no sistema do
+    terreno. Devolve o mesmo formato de `rm.fundo_da_area`, ou None."""
+    import numpy as np
+    from rasterio import warp
+    from rasterio.enums import Resampling
+    from affine import Affine
+    lat = [q[0] for a in areas for g in a["poligonos"] for q in g["externo"]]
+    lon = [q[1] for a in areas for g in a["poligonos"] for q in g["externo"]]
+    if not lat:
+        return None
+    xs, ys = warp.transform("EPSG:4326", mos["crs"], lon, lat)
+    l, r_, b, t = min(xs), max(xs), min(ys), max(ys)
+    mx, my = (r_ - l) * margem, (t - b) * margem
+    l, r_, b, t = l - mx, r_ + mx, b - my, t + my
+    lado = max(r_ - l, t - b) / float(max_px)
+    w, h = max(2, int(math.ceil((r_ - l) / lado))), max(2, int(math.ceil((t - b) / lado)))
+    tr = Affine(lado, 0, l, 0, -lado, t)
+    z = np.full((h, w), np.nan, dtype="float32")
+    warp.reproject(mos["z"], z, src_transform=mos["transform"], src_crs=mos["crs"],
+                   dst_transform=tr, dst_crs=mos["crs"], src_nodata=np.nan,
+                   dst_nodata=np.nan, resampling=Resampling.bilinear)
+    cinza = (_relevo(z, lado) * 200 + 40).astype("uint8")
+    rgb = np.dstack([cinza] * 3)
+    valido = np.isfinite(z)
+    for a in areas:
+        if not a.get("imagem"):
+            continue
+        try:
+            f = rm.fundo_da_area(a, max_px=max_px)
+        except Exception:
+            f = None
+        if f is None:
+            continue
+        dst = np.zeros((3, h, w), dtype="uint8")
+        warp.reproject(np.moveaxis(f["rgb"], -1, 0), dst, src_transform=f["transform"],
+                       src_crs=f["crs"], dst_transform=tr, dst_crs=mos["crs"],
+                       resampling=Resampling.bilinear)
+        m = np.zeros((h, w), dtype="uint8")
+        warp.reproject(f["valido"].astype("uint8"), m, src_transform=f["transform"],
+                       src_crs=f["crs"], dst_transform=tr, dst_crs=mos["crs"],
+                       resampling=Resampling.nearest)
+        m = m.astype(bool)
+        rgb[m] = np.moveaxis(dst, 0, -1)[m]
+        valido |= m
+    return {"rgb": rgb, "valido": valido, "transform": tr, "crs": mos["crs"],
+            "arquivo": "todas as áreas"}
+
+
 class GradeDaArea:
     """Tudo o que o mapa de uma área precisa, calculado uma vez: as
     coordenadas de cada pixel da imagem no sistema do terreno, o contorno
@@ -990,32 +1213,57 @@ class GradeDaArea:
         return np.where(fin, num / np.maximum(den, 1e-3), np.nan).astype("float32")
 
 
+def camada_de_calor(grade, val, req=None, alfa_max=None, linha=True):
+    """Só o calor, para pôr sobre a imagem (RGBA, transparente onde não há
+    o que pintar): a cor contínua da régua, o relevo sombreando a cor, o
+    sumiço abaixo de −95 dBm e a linha branca do requisito."""
+    import numpy as np
+    from scipy.ndimage import binary_erosion, binary_dilation
+    h, w = grade.dentro.shape
+    req = float(rm.ESCALAS["sinal_cob"]["req"]) if req is None else req
+    alfa_max = _ALFA_CALOR_EST if alfa_max is None else alfa_max
+    ok = np.isfinite(val) & grade.dentro
+    # Abaixo de −95 dBm a cor some aos poucos: ali já não há o que pintar.
+    alfa = np.where(ok, alfa_max * np.clip((val + 108.0) / 13.0, 0, 1), 0.0)
+    cor = cor_continua(np.where(ok, val, -95.0))
+    cor = cor * (0.62 + 0.38 * grade.sombra)[..., None]
+    if linha:
+        # A linha do requisito, branca sobre uma sombra escura.
+        acima = ok & (val > req)
+        larg = max(2, round(max(w, h) / 700))
+        borda = acima & ~binary_erosion(acima, iterations=larg)
+        sombra_l = binary_dilation(borda, iterations=1) & ~borda
+        cor[sombra_l] = cor[sombra_l] * 0.35
+        alfa = np.where(sombra_l, np.maximum(alfa, 0.85), alfa)
+        cor[borda] = 255.0
+        alfa = np.where(borda, 1.0, alfa)
+    return np.dstack([np.clip(cor, 0, 255).astype("uint8"),
+                      np.clip(alfa * 255, 0, 255).astype("uint8")])
+
+
+def _em_destaque(nome, destaque):
+    """`destaque`: None (todas), um nome, ou um conjunto de nomes."""
+    if destaque is None:
+        return True
+    if isinstance(destaque, str):
+        return nome == destaque
+    return nome in destaque
+
+
 def mapa_de_calor(grade, val, txs, destaque=None, req=None):
     """O mapa de calor sobre a imagem: a cor contínua da régua, o relevo
     sombreando a cor, a linha branca do requisito, o contorno da área e
-    as ERB/ERM (a `destaque` em amarelo, as outras em cinza). RGBA."""
+    as ERB/ERM (as em `destaque` em amarelo, as outras em cinza). RGBA."""
     import numpy as np
     from rasterio import warp
-    from scipy.ndimage import binary_erosion, binary_dilation
     from PIL import Image, ImageDraw
     fundo = grade.fundo
     h, w = fundo["rgb"].shape[:2]
-    req = float(rm.ESCALAS["sinal_cob"]["req"]) if req is None else req
-    ok = np.isfinite(val) & grade.dentro
-    # Abaixo de −95 dBm a cor some aos poucos: ali já não há o que pintar.
-    alfa = np.where(ok, _ALFA_CALOR_EST * np.clip((val + 108.0) / 13.0, 0, 1), 0.0)
-    cor = cor_continua(np.where(ok, val, -95.0))
-    cor = cor * (0.62 + 0.38 * grade.sombra)[..., None]
-    rgb = fundo["rgb"].astype("float32") * (1 - alfa[..., None]) + cor * alfa[..., None]
-    # A linha do requisito, branca sobre uma sombra escura.
-    acima = ok & (val > req)
-    larg = max(2, round(max(w, h) / 700))
-    borda = acima & ~binary_erosion(acima, iterations=larg)
-    sombra_l = binary_dilation(borda, iterations=1) & ~borda
-    rgb[sombra_l] = rgb[sombra_l] * 0.35
-    rgb[borda] = 255.0
+    cam = camada_de_calor(grade, val, req)
+    a = cam[..., 3:4].astype("float32") / 255.0
+    rgb = fundo["rgb"].astype("float32") * (1 - a) + cam[..., :3].astype("float32") * a
     out = np.dstack([np.clip(rgb, 0, 255).astype("uint8"),
-                     np.where(fundo["valido"] | ok, 255, 0).astype("uint8")])
+                     np.where(fundo["valido"] | (cam[..., 3] > 0), 255, 0).astype("uint8")])
     im = Image.fromarray(out, "RGBA")
     rm._desenhar_contorno(im, grade.area, fundo)
     dr = ImageDraw.Draw(im)
@@ -1028,7 +1276,7 @@ def mapa_de_calor(grade, val, txs, destaque=None, req=None):
         c, l = inv * (xs[0], ys[0])
         if not (0 <= c < w and 0 <= l < h):
             continue
-        em = destaque is None or tx["nome"] == destaque
+        em = _em_destaque(tx["nome"], destaque)
         lado = max(7, round(max(w, h) / (140 if em else 220)))
         dr.polygon([(c, l - lado), (c - lado, l + lado * 0.8), (c + lado, l + lado * 0.8)],
                    fill=(241, 196, 15, 255) if em else (150, 150, 150, 255),
@@ -1042,15 +1290,20 @@ def mapa_de_calor(grade, val, txs, destaque=None, req=None):
     return np.array(im)
 
 
-def legenda_continua_png(largura=900, altura=46):
+# A barra vai de −100 a −50: cobre o roxo da pior faixa e o verde-escuro
+# da melhor (≥ −60). Até −60 só, o verde-escuro do mapa não aparecia nela.
+ESCALA_MIN, ESCALA_MAX = -100.0, -50.0
+
+
+def legenda_continua_png(largura=900, altura=46, req=None):
     """A barra da escala contínua, para o slide."""
     import numpy as np, io as _io
     from PIL import Image
-    v = np.linspace(-100.0, -60.0, largura)
+    v = np.linspace(ESCALA_MIN, ESCALA_MAX, largura)
     cor = cor_continua(v)
     im = np.repeat(cor[None, :, :], altura, axis=0).astype("uint8")
-    req = float(rm.ESCALAS["sinal_cob"]["req"])
-    x = int(round((req + 100.0) / 40.0 * (largura - 1)))
+    req = float(rm.ESCALAS["sinal_cob"]["req"]) if req is None else req
+    x = int(round((req - ESCALA_MIN) / (ESCALA_MAX - ESCALA_MIN) * (largura - 1)))
     im[:, max(0, x - 2):x + 2] = 255
     buf = _io.BytesIO(); Image.fromarray(im, "RGB").save(buf, "PNG")
     return buf.getvalue()
@@ -1063,8 +1316,8 @@ def _escala_calor(s, x, y, w):
                          Inches(w), Inches(0.26))
     rm._txt_anglo(s, x, y - 0.05, w, 0.3, "RSSI estimado (dBm) — escala contínua",
                   9, True, rm.ANGLO["texto"])
-    for v in (-100, -90, -80, -75, -70, -60):
-        px = x + (v + 100.0) / 40.0 * w
+    for v in (-100, -90, -80, -75, -70, -60, -50):
+        px = x + (v - ESCALA_MIN) / (ESCALA_MAX - ESCALA_MIN) * w
         rm._txt_anglo(s, px - 0.3, y + 0.52, 0.6, 0.25, f"{v}", 8.5, v == -75,
                       rm.ANGLO["azul"] if v == -75 else rm.ANGLO["suave"])
     rm._txt_anglo(s, x, y + 0.78, w, 0.3, "linha branca no mapa: o requisito, −75 dBm",
@@ -1080,12 +1333,22 @@ def gerar(amostras, peers, areas, destino, cfg=None, malha=None, nome=None,
     em `destino`/estimativa. Cada área considera as ERB/ERM que estão
     DENTRO dela: um mapa de cada uma e o do conjunto delas. Devolve os
     arquivos gravados (vazio sem LAS ou sem ERB/ERM com posição)."""
-    import numpy as np
+    ctx = preparar(amostras, peers, areas, cfg, malha, aviso, infra)
+    if ctx is None:
+        return []
+    return relatorio(ctx, areas, destino, nome, aviso, quando, amostras)
+
+
+def preparar(amostras, peers, areas, cfg=None, malha=None, aviso=None, infra=None,
+             progresso=None):
+    """O cálculo, sem gravar nada: terreno, ERB/ERM, sinal de cada uma por
+    banda e a calibração com o survey. None sem LAS ou sem ERB/ERM com
+    posição."""
     aviso = aviso or (lambda t: None)
     prm = parametros(cfg)
     caminhos = [a["terreno"] for a in areas or [] if a.get("terreno")]
     if not caminhos:
-        return []
+        return None
     infra = Path(infra or (cfg.get("cobertura", "infraestrutura", fallback="")
                            if cfg is not None and cfg.has_section("cobertura") else "")
                  or INFRA_PADRAO)
@@ -1098,7 +1361,7 @@ def gerar(amostras, peers, areas, destino, cfg=None, malha=None, nome=None,
     if not any(t.get("lat") is not None for t in txs):
         aviso(f"  ! cobertura estimada não gerada: nenhuma ERB/ERM com posição "
               f"em {infra.name}")
-        return []
+        return None
     aviso(f"  cobertura estimada: terreno de {len(caminhos)} LAS, "
           f"{sum(1 for t in txs if t.get('lat') is not None)} ERB/ERM…")
     mos = mosaico(caminhos, prm["celula_m"],
@@ -1110,10 +1373,23 @@ def gerar(amostras, peers, areas, destino, cfg=None, malha=None, nome=None,
     bandas = sorted(({rm._norm_banda(a.get("banda")) for a in amostras or []
                       if a.get("banda")} | {m[1] for m in medidas}) - {None}) \
         or list(FREQ_MHZ)
-    polares, pares, usados = calcular(mos, txs, bandas, prm, medidas, aviso)
+    polares, pares, usados = calcular(mos, txs, bandas, prm, medidas, aviso,
+                                      progresso=progresso)
     cal = calibrar(pares, bandas, prm["min_calibracao"], prm["max_correcao_db"])
     for b in bandas:
         aviso(f"    {b}: {_txt_calibracao(cal[b], prm)}")
+    return {"prm": prm, "mos": mos, "bandas": bandas, "polares": polares,
+            "pares": pares, "usados": usados, "cal": cal, "medidas": medidas}
+
+
+def relatorio(ctx, areas, destino, nome=None, aviso=None, quando=None, amostras=None):
+    """Grava o que `preparar` calculou: os GeoTIFF em dBm, os mapas por
+    área e o deck. Devolve os arquivos gravados."""
+    import numpy as np
+    aviso = aviso or (lambda t: None)
+    prm, mos, bandas = ctx["prm"], ctx["mos"], ctx["bandas"]
+    polares, usados, cal = ctx["polares"], ctx["usados"], ctx["cal"]
+    medidas = ctx.get("medidas") or []
     pasta = Path(destino) / "estimativa"
     pasta.mkdir(parents=True, exist_ok=True)
     feitos = []
@@ -1132,7 +1408,7 @@ def gerar(amostras, peers, areas, destino, cfg=None, malha=None, nome=None,
             alvo = pasta / f"cobertura_estimada_{suf[b]}.tif"
             _gravar_grade(alvo, conj, mos, "RSSI estimado (dBm), conjunto das ERB/ERM")
             feitos.append(alvo)
-    req = float(rm.ESCALAS["sinal_cob"]["req"])
+    req = float(prm.get("requisito_dbm", rm.ESCALAS["sinal_cob"]["req"]))
     secoes = []
     for area in areas:
         dentro_tx = [t for t in usados if rm._na_area(area, t["lat"], t["lon"])]
